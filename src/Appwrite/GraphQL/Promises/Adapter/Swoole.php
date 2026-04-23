@@ -26,7 +26,7 @@ class Swoole extends Adapter
         return new GQLPromise($promise, $this);
     }
 
-    public function createRejected($reason): GQLPromise
+    public function createRejected(\Throwable $reason): GQLPromise
     {
         $promise = new SwoolePromise(function ($resolve, $reject) use ($reason) {
             $reject($reason);
