@@ -633,6 +633,77 @@ Http::delete('/v1/account/sessions')
         $response->noContent();
     });
 
+Http::delete('/v1/account/sessions/others')
+    ->desc('Delete other sessions')
+    ->groups(['api', 'account'])
+    ->label('scope', 'account')
+    ->label('event', 'users.[userId].sessions.[sessionId].delete')
+    ->label('audits.event', 'session.delete')
+    ->label('audits.resource', 'user/{user.$id}')
+    ->label('sdk', new Method(
+        namespace: 'account',
+        group: 'sessions',
+        name: 'deleteOtherSessions',
+        description: '/docs/references/account/delete-other-sessions.md',
+        auth: [AuthType::ADMIN, AuthType::SESSION, AuthType::JWT],
+        responses: [
+            new SDKResponse(
+                code: Response::STATUS_CODE_NOCONTENT,
+                model: Response::MODEL_NONE,
+            )
+        ],
+        contentType: ContentType::NONE
+    ))
+    ->label('abuse-limit', 100)
+    ->inject('response')
+    ->inject('user')
+    ->inject('dbForProject')
+    ->inject('locale')
+    ->inject('queueForEvents')
+    ->inject('queueForDeletes')
+    ->inject('store')
+    ->inject('proofForToken')
+    ->action(function (Response $response, User $user, Database $dbForProject, Locale $locale, Event $queueForEvents, Delete $queueForDeletes, Store $store, ProofsToken $proofForToken) {
+        $sessions = $user->getAttribute('sessions', []);
+        $currentSessionId = $user->sessionVerify($store->getProperty('secret', ''), $proofForToken);
+
+        if (!$currentSessionId) {
+            throw new Exception(Exception::USER_SESSION_NOT_FOUND);
+        }
+
+        $lastDeletedSession = null;
+        foreach ($sessions as $key => $session) {
+            /** @var Document $session */
+            if ($session->getId() === $currentSessionId) {
+                continue;
+            }
+
+            $dbForProject->deleteDocument('sessions', $session->getId());
+
+            $session
+                ->setAttribute('current', false)
+                ->setAttribute('countryName', $locale->getText('countries.' . strtolower($session->getAttribute('countryCode')), $locale->getText('locale.country.unknown')));
+
+            $lastDeletedSession = $session;
+
+            $queueForDeletes
+                ->setType(DELETE_TYPE_SESSION_TARGETS)
+                ->setDocument($session)
+                ->trigger();
+        }
+
+        $dbForProject->purgeCachedDocument('users', $user->getId());
+
+        if ($lastDeletedSession instanceof Document) {
+            $queueForEvents
+                ->setParam('userId', $user->getId())
+                ->setParam('sessionId', $lastDeletedSession->getId())
+                ->setPayload($response->output($lastDeletedSession, Response::MODEL_SESSION));
+        }
+
+        $response->noContent();
+    });
+
 Http::get('/v1/account/sessions/:sessionId')
     ->desc('Get session')
     ->groups(['api', 'account'])
@@ -3384,7 +3455,7 @@ Http::patch('/v1/account/email')
 
         $oldEmail = $user->getAttribute('email');
 
-        $email = \strtolower($email);
+        $email = \strtolower(\trim($email));
 
         // Makes sure this email is not already used in another identity
         $identityWithMatchingEmail = $dbForProject->findOne('identities', [
