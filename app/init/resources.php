@@ -323,11 +323,6 @@ function getDevice(string $root, string $connection = ''): Device
     }
 }
 
-$container->set('geodb', function ($register) {
-    /** @var Utopia\Registry\Registry $register */
-    return $register->get('geodb');
-}, ['register']);
-
 $container->set('passwordsDictionary', function ($register) {
     /** @var Utopia\Registry\Registry $register */
     return $register->get('passwordsDictionary');
