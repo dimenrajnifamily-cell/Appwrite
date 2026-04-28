@@ -1,10 +1,16 @@
 <?php
 
+use Appwrite\Databases\PresenceState;
+use Appwrite\Event\Event as QueueEvent;
+use Appwrite\Event\Message\Usage as UsageMessage;
+use Appwrite\Event\Publisher\Usage as UsagePublisher;
+use Appwrite\Event\Realtime as QueueRealtime;
 use Appwrite\Extend\Exception;
 use Appwrite\Extend\Exception as AppwriteException;
 use Appwrite\Messaging\Adapter\Realtime;
 use Appwrite\Network\Validator\Origin;
 use Appwrite\PubSub\Adapter\Pool as PubSubPool;
+use Appwrite\Usage\Context;
 use Appwrite\Utopia\Database\Documents\User;
 use Appwrite\Utopia\Request;
 use Appwrite\Utopia\Response;
@@ -30,6 +36,7 @@ use Utopia\Database\DateTime;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\Helpers\ID;
+use Utopia\Database\Helpers\Permission;
 use Utopia\Database\Helpers\Role;
 use Utopia\Database\Query;
 use Utopia\Database\Validator\Authorization;
@@ -37,6 +44,8 @@ use Utopia\DI\Container;
 use Utopia\DSN\DSN;
 use Utopia\Logger\Log;
 use Utopia\Pools\Group;
+use Utopia\Queue\Broker\Pool as BrokerPool;
+use Utopia\Queue\Queue;
 use Utopia\Registry\Registry;
 use Utopia\Span\Span;
 use Utopia\System\System;
@@ -49,6 +58,29 @@ require_once __DIR__ . '/init/span.php';
 
 /** @var Registry $register */
 $register = $GLOBALS['register'] ?? throw new \RuntimeException('Registry not initialized');
+
+/** @var Group $pools */
+$pools = $register->get('pools');
+$statsUsageConnection = System::getEnv('_APP_CONNECTIONS_QUEUE_STATS_USAGE', '');
+$publisherPoolName = 'publisher';
+
+if (!empty($statsUsageConnection)) {
+    try {
+        $pools->get('publisher_' . $statsUsageConnection);
+        $publisherPoolName = 'publisher_' . $statsUsageConnection;
+    } catch (Throwable) {
+        // Fallback to default publisher pool when custom one is unavailable.
+    }
+}
+
+$broker = new BrokerPool(publisher: $pools->get($publisherPoolName));
+$publisherForUsage = new UsagePublisher(
+    $broker,
+    new Queue(System::getEnv(
+        '_APP_STATS_USAGE_QUEUE_NAME',
+        \Appwrite\Event\Event::STATS_USAGE_QUEUE_NAME
+    ))
+);
 
 $registerConnectionResources ??= require __DIR__ . '/init/realtime/connection.php';
 
@@ -225,6 +257,7 @@ if (!function_exists('getRealtime')) {
     }
 }
 
+
 if (!function_exists('getTelemetry')) {
     function getTelemetry(int $workerId): Utopia\Telemetry\Adapter
     {
@@ -244,12 +277,128 @@ if (!function_exists('triggerStats')) {
     }
 }
 
+if (!function_exists('triggerPresenceUsage')) {
+    function triggerPresenceUsage(int $value, string $projectId): void
+    {
+        if (empty($projectId)) {
+            return;
+        }
+
+        try {
+            global $publisherForUsage;
+
+            $consoleDB = getConsoleDB();
+            /** @var Document $project */
+            $project = $consoleDB->getAuthorization()->skip(
+                fn () => $consoleDB->getDocument('projects', $projectId)
+            );
+
+            if ($project->isEmpty()) {
+                return;
+            }
+
+            $usage = new Context();
+            $usage->addMetric(METRIC_USERS_PRESENCE, $value);
+
+            $publisherForUsage->enqueue(new UsageMessage(
+                project: $project,
+                metrics: $usage->getMetrics(),
+            ));
+        } catch (Throwable $th) {
+            logError($th, 'realtimeStats', tags: ['projectId' => $projectId]);
+        }
+    }
+}
+
+if (!function_exists('triggerPresenceEvent')) {
+    function getQueueForEventsForProject(Document $project, User $user): QueueEvent
+    {
+        global $register;
+
+        /** @var Group $pools */
+        $pools = $register->get('pools');
+
+        $queueForEvents = new QueueEvent(new BrokerPool(
+            publisher: $pools->get('publisher')
+        ));
+
+        $queueForEvents->setProject($project);
+        $queueForEvents->setUser($user);
+
+        return $queueForEvents;
+    }
+
+    function triggerPresenceEvent(
+        Server $server,
+        Realtime $realtime,
+        Document $project,
+        User $user,
+        string $eventName,
+        Document $presence
+    ): void {
+        if ($project->isEmpty() || $presence->isEmpty()) {
+            return;
+        }
+
+        try {
+            $queueForEvents = getQueueForEventsForProject($project, $user);
+            $queueForEvents
+                ->setEvent($eventName)
+                ->setParam('presenceId', $presence->getId())
+                ->setPayload($presence->getArrayCopy());
+
+            (new QueueRealtime())
+                ->setProject($project)
+                ->setUser($user)
+                ->from($queueForEvents)
+                ->trigger();
+        } catch (Throwable $th) {
+            logError($th, 'realtimePresenceEvent', tags: [
+                'projectId' => $project->getId(),
+                'event' => $eventName,
+            ]);
+        }
+    }
+}
+
+if (!function_exists('setPermission')) {
+    function setPermission(Document $document, ?array $permissions, Authorization $authorization): void
+    {
+        $allowedPermissions = [
+            Database::PERMISSION_READ,
+            Database::PERMISSION_UPDATE,
+            Database::PERMISSION_DELETE,
+            Database::PERMISSION_WRITE,
+        ];
+        $permissions = Permission::aggregate($permissions, $allowedPermissions);
+        foreach (Database::PERMISSIONS as $type) {
+            foreach ($permissions as $permission) {
+                $permission = Permission::parse($permission);
+                if ($permission->getPermission() != $type) {
+                    continue;
+                }
+                $role = (new Role(
+                    $permission->getRole(),
+                    $permission->getIdentifier(),
+                    $permission->getDimension()
+                ))->toString();
+                if (!$authorization->hasRole($role)) {
+                    throw new Exception(Exception::USER_UNAUTHORIZED, 'Permissions must be one of: (' . \implode(', ', $authorization->getRoles()) . ')');
+                }
+            }
+        }
+        sort($permissions, SORT_STRING);
+        $document->setAttribute('$permissions', $permissions);
+    }
+}
+
 global $container;
 $container->set('pools', function ($register) {
     return $register->get('pools');
 }, ['register']);
 
 $realtime = getRealtime();
+$presenceState = new PresenceState();
 
 /**
  * Table for statistics across all workers.
@@ -935,7 +1084,7 @@ $server->onOpen(function (int $connection, SwooleRequest $request) use ($server,
     }
 });
 
-$server->onMessage(function (int $connection, string $message) use ($server, $realtime, $containerId, $register) {
+$server->onMessage(function (int $connection, string $message) use ($server, $realtime, $containerId, $register, $presenceState) {
     $project = null;
     $authorization = null;
     $projectId = $realtime->connections[$connection]['projectId'] ?? null;
@@ -960,6 +1109,17 @@ $server->onMessage(function (int $connection, string $message) use ($server, $re
         $authorization = $realtime->connections[$connection]['authorization'] ?? null;
         if ($authorization === null) {
             $authorization = new Authorization();
+        }
+
+        // Ensure `$authorization` contains the same roles as the realtime connection.
+        // `setPermission()` validates against `$authorization->getRoles()`, but roles are
+        // computed/stored separately in the realtime adapter connection tree.
+        $connectionRoles = $realtime->connections[$connection]['roles'] ?? [];
+        foreach ($connectionRoles as $role) {
+            if ($authorization->hasRole($role)) {
+                continue;
+            }
+            $authorization->addRole($role);
         }
 
         $database = getConsoleDB();
@@ -1289,6 +1449,86 @@ $server->onMessage(function (int $connection, string $message) use ($server, $re
 
                 break;
 
+            case 'presence':
+                $userId = $realtime->connections[$connection]['userId'];
+                if (empty($userId)) {
+                    throw new Exception(Exception::USER_UNAUTHORIZED, 'User must be authorized');
+                }
+                /** @var User $user */
+                $user = $database->getDocument('users', $userId);
+
+                if ($user->isEmpty()) {
+                    throw new Exception(Exception::USER_NOT_FOUND, params:[$userId]);
+                }
+
+                if (!is_array($message['data'])) {
+                    throw new Exception(Exception::REALTIME_MESSAGE_FORMAT_INVALID, 'Payload is not valid.');
+                }
+
+                if (!array_key_exists('status', $message['data'])) {
+                    throw new Exception(Exception::REALTIME_MESSAGE_FORMAT_INVALID, 'Payload is not valid. status must be provided');
+                }
+
+                if (array_key_exists('permissions', $message['data']) && !\is_array($message['data']['permissions'])) {
+                    throw new Exception(Exception::REALTIME_MESSAGE_FORMAT_INVALID, 'Payload is not valid. permissions must be an array.');
+                }
+
+                $presenceData = [
+                    'userInternalId' => $user->getSequence(),
+                    'userId' => $user->getId(),
+                    'source' => 'realtime',
+                    'status' => $message['data']['status']
+                ];
+
+                // TODO: add the created presence id to the connections connection id array for deletion at the end(bulk delete)
+
+                if (array_key_exists('metadata', $message['data'])) {
+                    $presenceData['metadata'] = $message['data']['metadata'];
+                }
+                $presenceDocument = new Document($presenceData);
+                $presenceState->setPermissions($presenceDocument, $message['data']['permissions'] ?? null, $user, $authorization);
+
+                $presenceId = $message['data']['presenceId'] ?? 'unique()';
+                $presence = $presenceState->upsertForUser(
+                    $database,
+                    $presenceDocument,
+                    $presenceId,
+                    $userId,
+                    function () use ($project): void {
+                        if ($project !== null && !$project->isEmpty()) {
+                            triggerPresenceUsage(1, $project->getId());
+                        }
+                    }
+                );
+
+                $presence->removeAttribute('hostname');
+
+                $realtime->connections[$connection]['presences'] = array_merge($realtime->connections[$connection]['presences'] ?? [], [$presence->getId()]);
+
+                $responsePayload = json_encode([
+                    'type' => 'response',
+                    'data' => [
+                        'to' => 'presence',
+                        'presence' => $presence->getArrayCopy()
+                    ]
+                ]);
+
+                $server->send([$connection], $responsePayload);
+
+                if ($project !== null && !$project->isEmpty()) {
+                    $subscribeOutboundBytes = \strlen($responsePayload);
+
+                    if ($subscribeOutboundBytes > 0) {
+                        triggerStats([
+                            METRIC_REALTIME_OUTBOUND => $subscribeOutboundBytes,
+                        ], $project->getId());
+                    }
+                }
+
+                triggerPresenceEvent($server, $realtime, $project, $user, 'presences.[presenceId].upsert', $presence);
+
+                break;
+
             default:
                 throw new Exception(Exception::REALTIME_MESSAGE_FORMAT_INVALID, 'Message type is not valid.');
         }
@@ -1339,7 +1579,7 @@ $server->onMessage(function (int $connection, string $message) use ($server, $re
     }
 });
 
-$server->onClose(function (int $connection) use ($realtime, $stats, $register) {
+$server->onClose(function (int $connection) use ($server, $realtime, $stats, $register) {
     $projectId = null;
     $userId = null;
     $subscriptionsBeforeClose = 0;
@@ -1364,6 +1604,46 @@ $server->onClose(function (int $connection) use ($realtime, $stats, $register) {
             }
 
             $projectId = $realtime->connections[$connection]['projectId'];
+            $presenceIds = $realtime->connections[$connection]['presences'] ?? [];
+
+            if (
+                !empty($presenceIds)
+                && $projectId !== 'console'
+            ) {
+                /** @var string[] $presenceIds */
+                $presenceIds = \array_values(\array_unique($presenceIds));
+
+                if (!empty($presenceIds)) {
+                    $consoleDB = getConsoleDB();
+                    $project = $consoleDB->getAuthorization()->skip(fn () => $consoleDB->getDocument('projects', $projectId));
+
+                    if (!$project->isEmpty()) {
+                        $dbForProject = getProjectDB($project);
+                        $presences = $dbForProject->find('presenceLogs', [
+                            Query::equal('$id', $presenceIds),
+                        ]);
+                        try {
+                            $dbForProject->deleteDocuments('presenceLogs', [Query::equal('$id', $presenceIds)]);
+                        } catch (Throwable $th) {
+                            // swallow errors to avoid breaking disconnect cleanup
+                        }
+
+                        $deletedPresences = \count($presences);
+
+                        if ($deletedPresences > 0) {
+                            triggerPresenceUsage(-$deletedPresences, $project->getId());
+                        }
+
+                        foreach ($presences as $presence) {
+                            try {
+                                triggerPresenceEvent($server, $realtime, $project, new User([]), 'presences.[presenceId].delete', $presence);
+                            } catch (Throwable) {
+                                // Swallow errors to avoid breaking disconnect cleanup
+                            }
+                        }
+                    }
+                }
+            }
 
             triggerStats([
                 METRIC_REALTIME_CONNECTIONS => -1,

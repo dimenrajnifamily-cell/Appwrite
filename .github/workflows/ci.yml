@@ -425,7 +425,8 @@ jobs:
           VCS,
           Messaging,
           Migrations,
-          Project
+          Project,
+          Presence
         ]
         include:
           - service: Databases
